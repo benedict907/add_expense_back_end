@@ -14,7 +14,9 @@ Boundaries that keep this from becoming a mixing of the two modules:
   * Nothing is read back out of dues into the credit-card module.
 """
 
-from . import store
+import re
+
+from . import config, store
 
 DUES = "dues"
 SELF_OWNER_DEFAULT = "owner_me"
@@ -119,6 +121,76 @@ def credit_owner(credit: dict, rows) -> str:
     return matched.pop() if len(matched) == 1 else None
 
 
+_PRINCIPAL_WORDS = re.compile(r"\bprin(?:cipal)?\b", re.IGNORECASE)
+
+
+def _instalment_includes_interest(card_id: str) -> bool:
+    """The card parser's knowledge of its instalment rows, for rows stored
+    before `emiIncludesInterest` existed. Unknown card -> False (no change)."""
+    from .parsers import REGISTRY  # local: parsers import nothing from dues
+
+    try:
+        card = config.get_card(card_id)
+    except (config.ConfigError, RuntimeError):
+        return False
+    parser = REGISTRY.get(card.parser or "generic")
+    return bool(getattr(parser, "EMI_INSTALMENT_INCLUDES_INTEREST", None))
+
+
+def _is_conversion(txn) -> bool:
+    """A row booking a purchase into EMI. Checked by wording as well as type,
+    because statements imported before EMI_CONVERSION existed stored
+    "TRANSFER TO MERCHANT EMI" as an ordinary EMI charge."""
+    from .parsers import is_emi_conversion
+
+    return txn.get("transactionType") == "EMI_CONVERSION" or (
+        not txn.get("isCredit") and txn.get("transactionType") == "EMI"
+        and is_emi_conversion(txn.get("description") or "")
+    )
+
+
+def _progress(txn):
+    number, tenure = txn.get("emiNumber"), txn.get("emiTenure")
+    return (int(number), int(tenure)) if number and tenure else None
+
+
+def covered_interest_ids(rows, card_default: bool = False) -> set:
+    """EMI interest rows whose amount is already inside an instalment row.
+
+    SBI bills "FP EMI 01/09 … 10,089.90" — the whole instalment, interest
+    included — and also prints "INTEREST ON EMI 1,791.93" on its own row.
+    Adding both bills the interest twice. The instalment is what the bank
+    collects, so the separate interest row is dropped from the share.
+
+    An interest row is matched to an instalment by its n/N marker, or — when
+    it carries none — only if there is exactly one such instalment on the
+    statement. Anything ambiguous is left alone rather than guessed.
+    """
+    instalments = []
+    for txn in rows:
+        if txn.get("transactionType") != "EMI" or _PRINCIPAL_WORDS.search(txn.get("description") or ""):
+            continue
+        if _is_conversion(txn):
+            continue
+        includes = txn.get("emiIncludesInterest")
+        if includes is None:
+            includes = card_default
+        if includes:
+            instalments.append(txn)
+    if not instalments:
+        return set()
+
+    covered = set()
+    marked = {_progress(t) for t in instalments if _progress(t)}
+    for txn in rows:
+        if txn.get("transactionType") != "INTEREST" or not txn.get("isEMI"):
+            continue
+        progress = _progress(txn)
+        if (progress and progress in marked) or (not progress and len(instalments) == 1):
+            covered.add(txn.get("transactionId"))
+    return covered
+
+
 def compute_share(data_root: str, statement_id: str, owner_id: str) -> float:
     """What `owner_id` actually owes on this statement.
 
@@ -131,12 +203,24 @@ def compute_share(data_root: str, statement_id: str, owner_id: str) -> float:
     each person's figure honest while a statement is still being reviewed.
 
     Payments are excluded: they settle the *previous* cycle, not this one.
+    So are EMI conversions (never in OWNED_TYPES), and interest that an
+    instalment row already includes.
     """
-    rows = list((store.get_transactions(data_root, statement_id) or {}).values())
+    stored = store.get_transactions(data_root, statement_id) or {}
+    rows = [{"transactionId": key, **txn} for key, txn in stored.items()]
+    card_id = next((t.get("cardId") for t in rows if t.get("cardId")), None)
+    covered = covered_interest_ids(
+        rows, _instalment_includes_interest(card_id) if card_id else False
+    )
 
     total = 0.0
     for txn in rows:
         if txn.get("transactionType") not in OWNED_TYPES:
+            continue
+        # Interest already billed inside its instalment (see above), and the
+        # conversion row, which moves a purchase into a loan rather than
+        # billing anything.
+        if txn["transactionId"] in covered or _is_conversion(txn):
             continue
         if txn.get("transactionType") in REDUCING_TYPES and not txn.get("ownerId"):
             # Nobody claimed it, so work out whose purchase earned it rather

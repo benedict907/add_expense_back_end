@@ -646,3 +646,225 @@ def _run():
 
 if __name__ == "__main__":
     sys.exit(_run())
+
+
+# ---------- signed balances and EMI conversion (SBI, Nov 2026) ----------
+
+SBI_CARD = CardConfig(id="sbi", cardName="BPCL SBI OCTANE", bankName="SBI Cards",
+                      lastFourDigits="8160", parser="sbi")
+
+# The summary is laid out as SBI prints it (headings wrapped, five figures on
+# one line); the rows are the real ones from the November 2026 statement.
+# Previous 1,08,724.69 − credits 1,87,801.52 + debits 84,126.52 + fees 3,964.72
+# = outstanding 9,014.41, while the amount due is a credit balance.
+SBI_NOV_LINES = [
+    "Statement Date 07 Nov 2026",
+    "Payment Due Date 27 Nov 2026",
+    "Total Amount Due",
+    "-61,744.00",
+    "Minimum Amount Due",
+    "0.00",
+    "Credit Limit 2,20,000.00",
+    "ACCOUNT SUMMARY",
+    "Previous Payments/ Purchases/ Fee, Taxes & Total",
+    "Balance Credits Debits Interest Outstanding",
+    "1,08,724.69 1,87,801.52 84,126.52 3,964.72 9,014.41",
+    "Date Transaction Details Amount",
+    "08 Oct 26 AMAZON IN 199.00 C",
+    "08 Oct 26 #AMAZON IN 79,056.52 D",
+    "08 Oct 26 AMAZON IN 78,857.52 C",
+    "11 Oct 26 MERCHANT EMI PROC FEE (EXCL TAX 12.42) 69.00 D",
+    "11 Oct 26 TRANSFER TO MERCHANT EMI 79,056.52",
+    "25 Oct 26 FUEL SURCHARGE WAIVER EXCL TAX 20.00 C",
+    "25 Oct 26 R S ENERGY HUB 7101583 IN 2,020.00 D",
+    "27 Oct 26 PAYMENT RECEIVED 000000000EKT5TE820RGRZM 1,08,725.00 C",
+    "29 Oct 26 KINDER HOSPITAL KOCHI IN 3,050.00 D",
+    "07 Nov 26 INTEREST ON EMI 1,791.93 D",
+    "07 Nov 26 FP EMI 01/09(EXCL TAX 322.55) 10,089.90 M",
+    "IGST DB @ 18.00% 604.79 D",
+    "07 Nov 26 ANNUAL FEE CHARGED (EXCL TAX 269.82) 1,499.00 D",
+    "Transactions highlighted in grey are EMI transactions",
+]
+
+
+def _sbi_nov():
+    from creditcards.parsers.banks import SBIParser
+
+    return SBIParser(SBI_CARD).parse(Extraction("text", SBI_NOV_LINES, [], 3), "2026-11")
+
+
+def test_signed_money_keeps_every_credit_balance_notation():
+    f = parsers.parse_signed_money
+    for text in ("-61,744.00", "-₹61,744", "₹ -61,744", "−61,744.00",
+                 "(61,744.00)", "61,744.00 Cr"):
+        assert f(text) == -61744.0, text
+    assert f("₹ 4,825.00") == 4825.0
+    assert f("4,825.00 Dr") == 4825.0
+    # A dash used as a separator is not a sign.
+    assert f("Total Amount Due - 4,825.00") == 4825.0
+    assert f("₹0") == 0.0
+    # Reward points and percentages are not money.
+    assert f("points 379") is None
+    assert f("18%") is None
+
+
+def test_negative_total_amount_due_stays_negative():
+    s = _sbi_nov()
+    assert s.totalAmount == -61744.0, s.totalAmount
+    assert s.minimumDue == 0.0, s.minimumDue
+
+
+def test_total_outstanding_is_kept_separate_from_amount_due():
+    s = _sbi_nov()
+    assert s.totalOutstanding == 9014.41, s.totalOutstanding
+    assert s.previousBalance == 108724.69
+    assert s.paymentsCredits == 187801.52
+    assert s.purchases == 84126.52
+    assert s.feesInterest == 3964.72
+
+
+def test_credit_balance_in_the_grid_keeps_its_sign():
+    from creditcards.parsers.banks import SBIParser
+
+    lines = [
+        "ACCOUNT SUMMARY",
+        "-500.00 1,000.00 200.00 0.00 -1,300.00",
+        "Date Transaction Details Amount",
+        "12/08/2026 BIG BAZAAR CHENNAI 200.00",
+    ]
+    s = SBIParser(SBI_CARD).parse(Extraction("text", lines, [], 1), "2026-08")
+    assert s.previousBalance == -500.0
+    assert s.totalOutstanding == -1300.0
+    # A flow field stays a magnitude.
+    assert s.paymentsCredits == 1000.0
+
+
+def test_emi_conversion_row_is_not_a_purchase_or_an_instalment():
+    s = _sbi_nov()
+    by_desc = {t.description: t for t in s.transactions}
+    transfer = by_desc["TRANSFER TO MERCHANT EMI"]
+    assert transfer.transactionType == parsers.EMI_CONVERSION
+    assert transfer.transactionType not in parsers.SPEND_TYPES
+    # The original purchase is still one purchase, counted once.
+    purchases = [t for t in s.transactions if t.transactionType == parsers.PURCHASE]
+    assert sum(t.amount for t in purchases) == 84126.52
+    assert s.reconciliation == "RECONCILED", (s.extractedTotal, s.purchases)
+    # Billed EMI legs only: instalment, its interest and the processing fee.
+    # The 79,056.52 conversion must not be in here.
+    assert s.emiTotal == round(10089.90 + 1791.93 + 69.00, 2), s.emiTotal
+
+
+def test_instalment_progress_and_interest_basis_are_recorded():
+    s = _sbi_nov()
+    fp = next(t for t in s.transactions if t.description.startswith("FP EMI"))
+    assert (fp.emiNumber, fp.emiTenure) == (1, 9)
+    assert fp.emiIncludesInterest is True
+    interest = next(t for t in s.transactions if t.description == "INTEREST ON EMI")
+    assert interest.transactionType == parsers.INTEREST and interest.isEMI
+
+
+def test_credit_direction_is_recorded_on_every_row():
+    s = _sbi_nov()
+    credits = {t.description for t in s.transactions if t.isCredit}
+    assert "AMAZON IN" in credits
+    assert any(d.startswith("PAYMENT RECEIVED") for d in credits)
+    assert not next(t for t in s.transactions if t.description == "#AMAZON IN").isCredit
+
+
+def test_attached_minus_marks_a_row_as_credit():
+    lines = ["Date Transaction Details Amount", "12/08/2026 SOME STORE REFUND -199.00",
+             "13/08/2026 UPI-REF-1,200.00"]
+    s = parsers.get_parser(CARD.__class__(id="g", cardName="g", bankName="g",
+                                          lastFourDigits="1", parser="generic")
+                           ).parse(Extraction("text", lines, [], 1), "2026-08")
+    refund, upi = s.transactions
+    assert refund.isCredit and refund.transactionType == parsers.REFUND
+    # A hyphen inside the description is not a sign.
+    assert not upi.isCredit
+
+
+def test_kotak_conversion_credit_still_nets_the_purchase_off():
+    lines = [
+        "Transactions Details from 21-May-2026 to 20-Jun-2026",
+        "11-Jun-2026 IDIGIT Cochin IN (Convert To EMI) Hardware 45,100.00",
+        "15-Jun-2026 EMI CONV IDIGIT C(018) 45,100.00 Cr",
+    ]
+    s = parsers.get_parser(CARD).parse(Extraction("text", lines, [], 1), "2026-06")
+    conv = s.transactions[1]
+    assert conv.isCredit and conv.transactionType == parsers.CREDIT
+
+
+def test_card_payments_worded_without_payment_received_are_payments():
+    from creditcards.parsers.banks import HDFCParser, KotakParser
+
+    hdfc = CardConfig(id="h", cardName="h", bankName="h", lastFourDigits="1", parser="hdfc")
+    assert HDFCParser(hdfc).classify(
+        "CC PAYMENT 283630916329 PayZapp (Ref# 00000000001102021490753)", True
+    ) == parsers.PAYMENT
+    assert KotakParser(CARD).classify("MB2CC/UPI/630892688936", True) == parsers.PAYMENT
+    # Cashback is still a credit, not a payment.
+    assert HDFCParser(hdfc).classify("10% Swiggy CashBack", True) == parsers.CREDIT
+
+
+# ---------- dues: interest already inside an instalment ----------
+
+def _sbi_rows(**instalment_extra):
+    return {
+        "i1": {"cardId": "sbi", "transactionType": "EMI", "isEMI": True,
+               "description": "FP EMI 01/09(EXCL TAX 322.55)", "amount": 10089.90,
+               "emiNumber": 1, "emiTenure": 9, "ownerId": "me", **instalment_extra},
+        "i2": {"cardId": "sbi", "transactionType": "INTEREST", "isEMI": True,
+               "description": "INTEREST ON EMI", "amount": 1791.93, "ownerId": "me"},
+        "p1": {"cardId": "sbi", "transactionType": "PURCHASE", "isEMI": False,
+               "description": "KINDER HOSPITAL KOCHI IN", "amount": 3050.00, "ownerId": "me"},
+        "c1": {"cardId": "sbi", "transactionType": "EMI_CONVERSION", "isEMI": True,
+               "description": "TRANSFER TO MERCHANT EMI", "amount": 79056.52, "ownerId": "me"},
+    }
+
+
+def _share(rows, monkeypatch_parser="sbi"):
+    from creditcards import config, dues, store
+
+    original_get, original_card = store.get_transactions, config.get_card
+    store.get_transactions = lambda root, sid: rows
+    config.get_card = lambda cid: CardConfig(id=cid, cardName="x", bankName="x",
+                                             lastFourDigits="1", parser=monkeypatch_parser)
+    try:
+        return dues.compute_share("root", "sbi_2026-11", "me")
+    finally:
+        store.get_transactions, config.get_card = original_get, original_card
+
+
+def test_dues_do_not_bill_emi_interest_twice():
+    # Instalment (interest included) + purchase. The separate interest row and
+    # the conversion row add nothing.
+    assert _share(_sbi_rows(emiIncludesInterest=True)) == round(10089.90 + 3050.00, 2)
+
+
+def test_dues_use_the_card_parser_for_rows_stored_before_the_flag():
+    assert _share(_sbi_rows()) == round(10089.90 + 3050.00, 2)
+
+
+def test_dues_keep_interest_when_the_instalment_is_principal_only():
+    rows = _sbi_rows()
+    rows["i1"] = {**rows["i1"], "description": "EMI PRIN FOR DEVICE (001/009)"}
+    assert _share(rows, monkeypatch_parser="kotak") == round(10089.90 + 1791.93 + 3050.00, 2)
+
+
+def test_unmarked_interest_is_left_alone_when_two_instalments_could_own_it():
+    from creditcards import dues
+
+    rows = [
+        {"transactionId": "a", "transactionType": "EMI", "description": "FP EMI 01/09", "emiNumber": 1, "emiTenure": 9},
+        {"transactionId": "b", "transactionType": "EMI", "description": "FP EMI 03/06", "emiNumber": 3, "emiTenure": 6},
+        {"transactionId": "c", "transactionType": "INTEREST", "isEMI": True, "description": "INTEREST ON EMI"},
+        {"transactionId": "d", "transactionType": "INTEREST", "isEMI": True, "description": "EMI INT (003/006)", "emiNumber": 3, "emiTenure": 6},
+    ]
+    assert dues.covered_interest_ids(rows, card_default=True) == {"d"}
+
+
+def test_legacy_conversion_row_is_neither_billed_nor_an_instalment():
+    rows = _sbi_rows()
+    # As stored before EMI_CONVERSION existed.
+    rows["c1"] = {**rows["c1"], "transactionType": "EMI"}
+    assert _share(rows) == round(10089.90 + 3050.00, 2)

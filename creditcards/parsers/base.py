@@ -25,6 +25,10 @@ PAYMENT = "PAYMENT"
 FEE = "FEE"
 INTEREST = "INTEREST"
 CREDIT = "CREDIT"
+# The row that books a purchase into an EMI plan ("TRANSFER TO MERCHANT EMI").
+# It moves an existing purchase into a loan; it is not a second purchase, so it
+# is never spending and never part of the billed EMI total.
+EMI_CONVERSION = "EMI_CONVERSION"
 OTHER = "OTHER"
 
 # Types representing money spent this cycle. Payments, refunds and cashback
@@ -36,6 +40,50 @@ SPEND_TYPES = {PURCHASE, EMI, FEE, INTEREST}
 # ("18"), or reference numbers ("20089477337934").
 MONEY = r"\d{1,3}(?:,\d{2,3})+(?:\.\d{1,2})?|\d+\.\d{2}"
 MONEY_RE = re.compile(rf"(?<![\d.])({MONEY})")
+
+# A summary figure with its sign. Statements show a credit balance as a
+# leading minus ("-61,744.00", "-₹61,744", "₹ -61,744"), a unicode minus,
+# parentheses ("(61,744.00)") or a trailing "Cr". The minus must be attached
+# to the number or the currency glyph — "Total Amount Due - 4,825" uses the
+# dash as a separator, not a sign. Plain integers are accepted only right
+# after a currency glyph ("₹0"), so reward points and percentages stay out.
+_CURRENCY = r"(?:₹|rs\.?|inr)"
+SIGNED_MONEY_RE = re.compile(
+    rf"(?:(?<![\w)])(?P<minus>[-−–]))?"
+    rf"(?:(?P<open>\()\s?)?"
+    rf"(?P<cur>{_CURRENCY}\s?)?"
+    rf"(?P<minus2>[-−–])?"
+    rf"(?<![\d.,])(?P<num>{MONEY}|\d+(?![\d,.]))"
+    rf"(?:\s?(?P<close>\)))?"
+    rf"(?:\s?(?P<cr>cr|dr)\b\.?)?",
+    re.IGNORECASE,
+)
+
+
+def parse_signed_money(text: str):
+    """First money value in `text`, negative when the statement marks it so.
+
+    Returns None when there is no money value. Never drops a sign: a credit
+    balance must stay a credit balance all the way to the screen.
+    """
+    if not text:
+        return None
+    for match in SIGNED_MONEY_RE.finditer(text):
+        num = match.group("num")
+        if not num:
+            continue
+        # A bare integer only counts when a currency glyph introduced it.
+        if "," not in num and "." not in num and not match.group("cur"):
+            continue
+        value = float(num.replace(",", ""))
+        negative = bool(match.group("minus") or match.group("minus2"))
+        if match.group("open") and match.group("close"):
+            negative = True
+        if (match.group("cr") or "").lower() == "cr":
+            negative = True
+        return -value if negative and value else value
+    return None
+
 
 _EMI_WORDS = re.compile(
     r"\b(emi|instal?lment|installment|amortization|flexipay|smart ?emi|"
@@ -56,9 +104,28 @@ def _emi_text(description: str) -> str:
 
 # "EMI 03/12", "(003/020)", "<17/24>", "3 OF 12"
 _EMI_PROGRESS = re.compile(r"[(<]?\b(\d{1,3})\s*(?:/|of)\s*(\d{1,3})\b[)>]?", re.IGNORECASE)
+# Rows that book a purchase into an EMI plan. Deliberately narrow: "MERCHANT
+# EMI PROC FEE" is a fee, and "FP EMI 01/09" is an instalment.
+_EMI_CONVERSION_WORDS = re.compile(
+    r"\btransfer\s+to\s+(?:merchant\s+)?emi\b|\bemi\s+conv(?:ersion)?\b|"
+    r"\bconver(?:ted|sion)\s+(?:to|into)\s+emi\b|\bemi\s+booking\b",
+    re.IGNORECASE,
+)
+# Wording that says an EMI row is the principal leg only.
+_EMI_PRINCIPAL_WORDS = re.compile(r"\b(prin(?:cipal)?)\b", re.IGNORECASE)
+
+
+def is_emi_conversion(description: str) -> bool:
+    """Whether a row books a purchase into an EMI plan (not an instalment)."""
+    return bool(_EMI_CONVERSION_WORDS.search(_emi_text(description)))
+
+
 _PAYMENT_WORDS = re.compile(
     r"\b(payment received|payment recd|pymt recd|payment - thank you|thank ?you|"
-    r"autopay|auto ?debit|funds transfer|bill ?pay)\b",
+    r"autopay|auto ?debit|funds transfer|bill ?pay|"
+    # HDFC "CC PAYMENT … PayZapp", Kotak "MB2CC/UPI/…" (mobile banking to
+    # credit card), and Bharat BillPay.
+    r"cc ?payment|mb2cc|bbps)\b",
     re.IGNORECASE,
 )
 _REFUND_WORDS = re.compile(
@@ -102,6 +169,12 @@ class ParsedTransaction:
     emiTenure: int = None
     emiNumber: int = None
     category: str = None
+    # Direction as the statement printed it. Stored so nothing downstream has
+    # to guess the sign from the type.
+    isCredit: bool = False
+    # For an instalment row: whether its amount already includes the interest
+    # billed on a separate row (SBI's "FP EMI" does). None = not known.
+    emiIncludesInterest: bool = None
 
 
 @dataclass
@@ -111,8 +184,13 @@ class ParsedStatement:
     statementPeriodEnd: str = None
     statementDate: str = None
     dueDate: str = None
+    # Signed. Negative means a credit balance (the bank owes you), never an
+    # amount to pay.
     totalAmount: float = None
     minimumDue: float = None
+    # Account-level balance, including principal not yet billed (EMI). Not the
+    # same thing as totalAmount, which is what this statement asks you to pay.
+    totalOutstanding: float = None
     previousBalance: float = None
     paymentsCredits: float = None
     purchases: float = None
@@ -144,6 +222,7 @@ class BaseParser:
     SUMMARY_FIELDS = (
         (re.compile(r"total\s+amount\s+due|total\s+dues", re.I), "totalAmount"),
         (re.compile(r"min(?:imum)?\s+amount\s+due|minimum\s+due", re.I), "minimumDue"),
+        (re.compile(r"total\s+outstanding(?:\s+balance)?|outstanding\s+balance", re.I), "totalOutstanding"),
         (re.compile(r"previous\s+(?:statement\s+)?(?:balance|dues)|opening\s+balance", re.I), "previousBalance"),
         (re.compile(r"payments?\s*(?:,|/|and|&)?\s*(?:other\s+)?credits?", re.I), "paymentsCredits"),
         (re.compile(r"purchases?\s+made|purchases?\s*(?:/|and|&)?\s*(?:other\s+)?debits?|new\s+spends?", re.I), "purchases"),
@@ -161,6 +240,15 @@ class BaseParser:
         r"(?P<end>\d{1,2}[\s/-][\w]{2,9}[,\s/-]+\d{2,4}|\d{2}[/-]\d{2}[/-]\d{2,4}|[A-Za-z]{3,9} \d{1,2},? \d{4})",
         re.I,
     )
+    # Fields whose sign carries meaning: a negative balance is a credit balance.
+    # Every other summary figure is a flow ("payments / credits", "purchases")
+    # whose label already says which way it moves, so it is kept as a magnitude
+    # — "Payments 5,000.00 Cr" is five thousand of payments, not minus five.
+    BALANCE_FIELDS = frozenset({"totalAmount", "previousBalance", "totalOutstanding"})
+    # Whether an EMI instalment row's amount includes the interest the
+    # statement bills on its own row. Bank-specific; None means unknown, which
+    # keeps principal "unknown" rather than guessed.
+    EMI_INSTALMENT_INCLUDES_INTEREST = None
     # How many following lines to search when a label carries no value itself.
     SUMMARY_LOOKAHEAD = 1
 
@@ -256,8 +344,13 @@ class BaseParser:
     # ---------- summary ----------
 
     def _money_after(self, text: str):
-        match = MONEY_RE.search(text)
-        return float(match.group(1).replace(",", "")) if match else None
+        return parse_signed_money(text)
+
+    def summary_value(self, attr: str, value):
+        """Apply the field's sign convention to a parsed summary figure."""
+        if value is None:
+            return None
+        return value if attr in self.BALANCE_FIELDS else abs(value)
 
     def parse_summary(self, lines, statement: ParsedStatement):
         for index, line in enumerate(lines):
@@ -310,7 +403,7 @@ class BaseParser:
                         break
                     value = self._money_after(nxt)
                 if value is not None:
-                    setattr(statement, attr, value)
+                    setattr(statement, attr, self.summary_value(attr, value))
 
     # ---------- transactions ----------
 
@@ -452,6 +545,12 @@ class BaseParser:
         before, amount, marker = split
         if amount == 0:
             return None
+        # "-199.00" — a minus attached to the amount marks a credit on layouts
+        # that print no Cr/C column. Only when the minus stands alone, so
+        # "REF-199.00" inside a description is not mistaken for a sign.
+        negative = bool(re.search(r"(?:^|\s)[-−]$", before))
+        if negative:
+            before = before[:-1]
 
         # A second date is the posting date on two-date layouts.
         posting_date = ""
@@ -471,7 +570,7 @@ class BaseParser:
         if not description:
             return None
 
-        is_credit = self.is_credit(before, marker)
+        is_credit = negative or self.is_credit(before, marker)
         txn_type = self.classify(description, is_credit, section_type)
         txn = ParsedTransaction(
             transactionDate=txn_date,
@@ -486,10 +585,19 @@ class BaseParser:
             # instalment, and counting it would inflate the EMI total.
             isEMI=bool(_EMI_WORDS.search(_emi_text(description))) and not is_credit,
             category=category,
+            isCredit=is_credit,
         )
-        if txn.isEMI:
+        if txn.isEMI and txn.transactionType != EMI_CONVERSION:
             self.attach_emi_details(txn)
         return txn
+
+    def looks_like_transaction(self, line: str, section_type=None, last_date: str = "") -> bool:
+        """Whether a raw line would be recognised as a transaction row.
+
+        Used by the debug endpoint to show what got picked up without
+        duplicating parse_row's logic.
+        """
+        return self.parse_row(line, section_type, last_date) is not None
 
     def classify(self, description: str, is_credit: bool, section_type=None) -> str:
         """Map a row to a type. Sign is a hint; wording and section decide."""
@@ -498,12 +606,18 @@ class BaseParser:
         # amount back ("EMI CONV … 45,100.00 Cr") and bills instalment one
         # instead; reading that as an EMI would add the sum twice over.
         if is_credit:
+            # A credit worded as an EMI conversion ("EMI CONV IDIGIT … Cr") is
+            # left as CREDIT: it is on the bill and nets the original purchase
+            # off, which is what reconciliation and dues need. The dashboard
+            # links it to the purchase so it is not read as a refund.
             if _REFUND_WORDS.search(description):
                 return REFUND
             if _PAYMENT_WORDS.search(description):
                 return PAYMENT
             return CREDIT
 
+        if is_emi_conversion(description):
+            return EMI_CONVERSION
         if _EMI_WORDS.search(_emi_text(description)):
             # An EMI block bills principal, interest and tax as separate rows.
             # Typing them accurately is what lets fees/interest reconcile; the
@@ -532,6 +646,8 @@ class BaseParser:
         what monthly totals use — never the original purchase value.
         """
         txn.emiAmount = txn.amount
+        if txn.transactionType == EMI and not _EMI_PRINCIPAL_WORDS.search(txn.description):
+            txn.emiIncludesInterest = self.EMI_INSTALMENT_INCLUDES_INTEREST
         match = _EMI_PROGRESS.search(txn.description)
         if match:
             number, tenure = int(match.group(1)), int(match.group(2))
@@ -572,7 +688,12 @@ class BaseParser:
         )
 
     def finalise(self, statement: ParsedStatement):
-        emis = [t for t in statement.transactions if t.isEMI]
+        # Billed instalment legs only. The conversion row moves the purchase
+        # into a loan; counting it would add the whole purchase again.
+        emis = [
+            t for t in statement.transactions
+            if t.isEMI and t.transactionType != EMI_CONVERSION
+        ]
         statement.emiTotal = round(sum(t.amount for t in emis), 2) if emis else 0.0
         # Reconcile before any fallback, so a computed figure is never compared
         # against itself.

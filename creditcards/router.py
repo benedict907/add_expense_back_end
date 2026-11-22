@@ -211,6 +211,7 @@ def debug_extract(
             "periodEnd": statement.statementPeriodEnd,
             "totalAmount": statement.totalAmount,
             "minimumDue": statement.minimumDue,
+            "totalOutstanding": statement.totalOutstanding,
             "previousBalance": statement.previousBalance,
             "paymentsCredits": statement.paymentsCredits,
             "purchases": statement.purchases,

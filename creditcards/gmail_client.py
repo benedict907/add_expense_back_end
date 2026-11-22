@@ -12,6 +12,7 @@ import base64
 import os
 from datetime import date, timedelta
 
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -56,7 +57,14 @@ def _credentials() -> Credentials:
         token_uri=TOKEN_URI,
         scopes=SCOPES,
     )
-    creds.refresh(Request())
+    try:
+        creds.refresh(Request())
+    except RefreshError as exc:
+        raise GmailError(
+            "Gmail refresh token is expired or revoked. Mint a new one with "
+            "python tools/gmail_oauth_setup.py and update GMAIL_REFRESH_TOKEN "
+            f"in the deployment environment. ({exc})"
+        ) from exc
     return creds
 
 

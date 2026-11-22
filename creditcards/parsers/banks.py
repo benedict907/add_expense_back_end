@@ -12,11 +12,14 @@ from .base import (
     EMI,
     FEE,
     INTEREST,
+    MONEY_RE,
     PAYMENT,
     PURCHASE,
     REFUND,
+    SIGNED_MONEY_RE,
     SPEND_TYPES,
     BaseParser,
+    parse_signed_money,
 )
 
 
@@ -115,6 +118,43 @@ class ICICIParser(BaseParser):
     )
 
     _DOUBLED = re.compile(r"\b(?:[A-Z]{2}){3,}\b")
+
+    # "Previous Balance Purchases / Charges Cash Advances Payments / Credits"
+    # prints all four labels on one line and all four figures on the next, in
+    # that order. The generic SUMMARY_FIELDS matcher checks each label
+    # independently and grabs whichever money comes first on the lookahead
+    # line — correct for the first column only. Payments/Credits ends up
+    # reading the same figure as Previous Balance (both grab the line's first
+    # number), so read this line positionally instead.
+    _FOUR_VALUE_SUMMARY_LABELS = re.compile(
+        r"previous\s+balance\s+purchases\s*/\s*charges\s+cash\s+advances\s+"
+        r"payments\s*/\s*credits",
+        re.I,
+    )
+
+    def parse_summary(self, lines, statement):
+        super().parse_summary(lines, statement)
+        self._four_value_summary_line(lines, statement)
+
+    def _four_value_summary_line(self, lines, statement):
+        for index, line in enumerate(lines):
+            if not self._FOUR_VALUE_SUMMARY_LABELS.search(line):
+                continue
+            for nxt in lines[index + 1: index + 3]:
+                if len(MONEY_RE.findall(nxt)) != 4:
+                    continue
+                values = [
+                    parse_signed_money(m.group(0))
+                    for m in SIGNED_MONEY_RE.finditer(nxt)
+                    if m.group("num") and ("," in m.group("num") or "." in m.group("num"))
+                ]
+                if len(values) == 4:
+                    previous, purchases, _cash_advances, payments = values
+                    statement.previousBalance = self.summary_value("previousBalance", previous)
+                    statement.purchases = self.summary_value("purchases", purchases)
+                    statement.paymentsCredits = self.summary_value("paymentsCredits", payments)
+                    return
+            return
 
     def reconcile(self, statement):
         """ICICI prints no purchases subtotal, only Total Amount Due.
@@ -298,11 +338,23 @@ class SBIParser(BaseParser):
         "paymentsCredits",
         "purchases",
         "feesInterest",
-        None,  # total outstanding — not the same thing as total amount due
+        # Account-level outstanding. Not the same thing as total amount due:
+        # it still holds EMI principal that has not been billed yet.
+        "totalOutstanding",
     )
     # Five money values on one line. Not every column is comma-grouped — the
-    # fee column is often small ("100.29") — so plain decimals count too.
-    _FIVE_MONEY = re.compile(r"^\s*(?:[\d,]+\.\d{2}\s+){4}[\d,]+\.\d{2}\s*$")
+    # fee column is often small ("100.29") — so plain decimals count too. A
+    # balance column can carry a sign ("-1,234.00", "(1,234.00)", "1,234.00 Cr").
+    _GRID_VALUE = r"(?:[-−]|\()?[\d,]+\.\d{2}\)?(?:\s?cr\b)?"
+    _FIVE_MONEY = re.compile(
+        rf"^\s*(?:{_GRID_VALUE}\s+){{4}}{_GRID_VALUE}\s*$", re.I
+    )
+    # FP EMI's amount is the whole instalment; the interest inside it is also
+    # billed on its own "INTEREST ON EMI" row. Evidence from real statements:
+    # FP EMI 10/12, 11/12, 12/12 all bill 2,381.88 while the interest row falls
+    # 126.34 → 84.99 → 42.85, and Total Outstanding − Total Amount Due equals
+    # the principal (instalment − interest) of the instalments still to come.
+    EMI_INSTALMENT_INCLUDES_INTEREST = True
     TXN_BLOCK_START = re.compile(r"^Date\s+Transaction Details\s+Amount", re.I)
     TXN_BLOCK_END = re.compile(r"^Transactions highlighted in grey", re.I)
 
@@ -325,10 +377,13 @@ class SBIParser(BaseParser):
         for line in lines[start: start + 8]:
             if not self._FIVE_MONEY.match(line):
                 continue
-            values = [float(v.replace(",", "")) for v in line.split()]
+            values = [
+                parse_signed_money(m.group(0))
+                for m in re.finditer(self._GRID_VALUE, line, re.I)
+            ]
             for attr, value in zip(self._SUMMARY_ORDER, values):
-                if attr:
-                    setattr(statement, attr, value)
+                if attr and value is not None:
+                    setattr(statement, attr, self.summary_value(attr, value))
             return
 
     def classify(self, description, is_credit, section_type=None):

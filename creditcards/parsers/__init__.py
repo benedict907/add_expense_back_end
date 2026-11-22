@@ -3,6 +3,7 @@
 from .base import (  # noqa: F401  (re-exported for callers)
     CREDIT,
     EMI,
+    EMI_CONVERSION,
     FEE,
     INTEREST,
     OTHER,
@@ -14,6 +15,8 @@ from .base import (  # noqa: F401  (re-exported for callers)
     ParsedStatement,
     ParsedTransaction,
     ParseError,
+    is_emi_conversion,
+    parse_signed_money,
 )
 from .banks import (
     AxisParser,
