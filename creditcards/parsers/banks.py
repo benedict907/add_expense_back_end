@@ -159,11 +159,13 @@ class ICICIParser(BaseParser):
     def reconcile(self, statement):
         """ICICI prints no purchases subtotal, only Total Amount Due.
 
-        With the previous balance cleared, that figure is this cycle's charges
-        (purchases, EMI principal, interest and tax) *less* anything credited
-        back — a refund, a reversal, cashback. Those credits are not carried in
-        the "Payments/Credits" line, so they have to come off here or a card
-        with a single refund reports a mismatch the size of the refund.
+        Total Amount Due = previous balance + this cycle's charges (purchases,
+        EMI principal, interest and tax) − payments − credits (refunds,
+        reversals, cashback). When the previous balance is printed, the full
+        equation is used: a credit can settle part of the previous bill
+        alongside a short payment, and assuming the previous balance was
+        cleared would take that credit off twice. Without it, fall back to
+        charges − credits, which holds when the last bill was paid in full.
         """
         charges = sum(
             t.amount for t in statement.transactions if t.transactionType in SPEND_TYPES
@@ -173,7 +175,13 @@ class ICICIParser(BaseParser):
             for t in statement.transactions
             if t.transactionType in (CREDIT, REFUND)
         )
-        extracted = round(charges - credited, 2)
+        extracted = charges - credited
+        if statement.previousBalance is not None:
+            paid = sum(
+                t.amount for t in statement.transactions if t.transactionType == PAYMENT
+            )
+            extracted += statement.previousBalance - paid
+        extracted = round(extracted, 2)
         statement.extractedTotal = extracted
         if statement.totalAmount is None:
             statement.reconciliation = "UNKNOWN"

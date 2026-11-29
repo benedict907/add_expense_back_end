@@ -868,3 +868,23 @@ def test_legacy_conversion_row_is_neither_billed_nor_an_instalment():
     # As stored before EMI_CONVERSION existed.
     rows["c1"] = {**rows["c1"], "transactionType": "EMI"}
     assert _share(rows) == round(10089.90 + 3050.00, 2)
+
+
+def test_icici_reconciles_when_a_credit_settles_part_of_the_previous_bill():
+    from creditcards.parsers.banks import ICICIParser
+
+    # Nov 2026 Amazon Pay: the 8,277.44 bill was paid 7,979.44 and a 298.00
+    # credit covered the rest. Charges − credits alone is 298 short.
+    lines = [
+        "Previous Balance 8,277.44",
+        "Total Amount Due 1,702.00",
+        "Date SerNo. Transaction Details Reward Points Amount",
+        "24/10/2026 12345678901 EXAMPLE STORE BANGALORE IN 0 298.00 CR",
+        "29/10/2026 12345678902 INFINITY PAYMENT RECEIVED, THANK YOU 0 7,979.44 CR",
+        "03/11/2026 12345678903 EXAMPLE GROCERY BANGALORE IN 12 1,228.00",
+        "03/11/2026 12345678904 EXAMPLE GROCERY BANGALORE IN 3 474.00",
+    ]
+    s = ICICIParser(ICICI_CARD).parse(Extraction("text", lines, [], 1), "2026-11")
+    assert s.previousBalance == 8277.44
+    assert s.reconciliation == "RECONCILED", (s.expectedTotal, s.extractedTotal)
+
