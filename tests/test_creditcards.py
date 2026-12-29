@@ -303,6 +303,127 @@ def test_emi_lineage_matches_previous_emi_owner():
     assert result["confidence"] >= owner_match.MIN_CONFIDENCE
 
 
+def test_emi_plan_key_is_the_same_every_month():
+    key = owner_match.emi_plan_key
+    assert key("2026-08", 3, 12) == key("2026-09", 4, 12) == "12_2026-06"
+    assert key("2027-01", 2, 6) == "6_2026-12"
+    assert key("2026-08", None, 12) is None
+
+
+def _emi_sync(rows, plans, existing=None):
+    """Owners given to `rows` [(type, number, tenure)] by a sync, in order."""
+    from creditcards import sync
+    from creditcards.parsers.base import ParsedStatement, ParsedTransaction
+
+    statement = ParsedStatement(statementMonth="2026-09")
+    statement.transactions = [
+        ParsedTransaction(
+            transactionDate="2026-09-07", description=f"ROW {i}", merchant=f"row {i}",
+            amount=100.0 + i, transactionType=kind, isEMI=True,
+            emiNumber=number, emiTenure=tenure,
+        )
+        for i, (kind, number, tenure) in enumerate(rows)
+    ]
+    owners = {"a": {"name": "A"}, "b": {"name": "B"}}
+    index = owner_match.OwnerIndex(
+        {}, [], owners, {"kotak": {k: {"ownerId": v} for k, v in plans.items()}}
+    )
+    payload, _, _ = sync._build_transactions(
+        statement, CARD, index, "kotak_2026-09", existing or {}, 1
+    )
+    return [row["ownerId"] for row in payload.values()]
+
+
+def test_emi_plan_owner_follows_later_instalments():
+    rows = [("EMI", 4, 12), ("INTEREST", 4, 12), ("EMI", 2, 6), ("PURCHASE", None, None)]
+    assert _emi_sync(rows, {"12_2026-06": "a"}) == ["a", "a", None, None]
+
+
+def test_unmarked_emi_interest_takes_the_owner_only_when_certain():
+    rows = [("EMI", 4, 12), ("EMI", 2, 6), ("INTEREST", None, None)]
+    assert _emi_sync(rows[:1] + rows[2:], {"12_2026-06": "a"}) == ["a", "a"]
+    assert _emi_sync(rows, {"12_2026-06": "a", "6_2026-08": "a"}) == ["a", "a", "a"]
+    assert _emi_sync(rows, {"12_2026-06": "a", "6_2026-08": "b"}) == ["a", "b", None]
+    assert _emi_sync(rows, {"12_2026-06": "a"}) == ["a", None, None]
+
+
+def test_indistinguishable_emi_plans_are_not_assigned():
+    rows = [("EMI", 4, 12), ("EMI", 4, 12)]
+    assert _emi_sync(rows, {"12_2026-06": "a"}) == [None, None]
+
+
+def test_hand_set_owner_beats_the_emi_plan():
+    existing = {"x": {"transactionDate": "2026-09-07", "amount": 100.0, "merchant": "row 0",
+                      "ownerId": "b", "ownerSource": owner_match.MANUAL}}
+    assert _emi_sync([("EMI", 4, 12)], {"12_2026-06": "a"}, existing) == ["b"]
+
+
+def test_assigning_an_emi_plan_updates_every_month_and_is_remembered():
+    from fastapi import HTTPException
+
+    from creditcards import config, router, store
+
+    db = {
+        "creditCardOwners": {"a": {"name": "A"}},
+        "creditCardTransactions": {
+            "kotak_2026-08": {"t1": {"cardId": "kotak"}, "other": {"cardId": "kotak"}},
+            "kotak_2026-09": {"t2": {"cardId": "kotak"}},
+        },
+    }
+
+    def get(root, *path):
+        node = db
+        for part in path:
+            node = (node or {}).get(part)
+        return node
+
+    def put(root, value, *path):
+        node = db
+        for part in path[:-1]:
+            node = node.setdefault(part, {})
+        node[path[-1]] = value
+
+    def update(root, values, *path):
+        for key, value in values.items():
+            put(root, value, *path, *key.split("/"))
+
+    refreshed = []
+    saved = (store.get, store.set_value, store.update, config.data_root, router.dues.refresh_statement)
+    store.get, store.set_value, store.update = get, put, update
+    config.data_root = lambda: "root"
+    router.dues.refresh_statement = lambda root, sid: refreshed.append(sid)
+
+    def assign(owner_id, *refs):
+        return router.assign_emi_plan_owner(router.EmiPlanOwnerAssignment(
+            cardId="kotak", tenure=12, startMonth="2026-06", ownerId=owner_id,
+            transactions=[{"statementId": s, "transactionId": t} for s, t in refs],
+        ))
+
+    try:
+        refs = [("kotak_2026-08", "t1"), ("kotak_2026-09", "t2")]
+        rows = db["creditCardTransactions"]
+        try:
+            assign("a", refs[0], ("kotak_2026-09", "missing"))
+            assert False, "a missing row must be refused"
+        except HTTPException as exc:
+            assert exc.status_code == 404
+        assert "ownerId" not in rows["kotak_2026-08"]["t1"]
+
+        assert assign("a", *refs)["updated"] == 2
+        assert rows["kotak_2026-08"]["t1"]["ownerName"] == "A"
+        assert rows["kotak_2026-09"]["t2"]["ownerId"] == "a"
+        assert "ownerId" not in rows["kotak_2026-08"]["other"]
+        assert db["creditCardEmiOwners"]["kotak"]["12_2026-06"]["ownerId"] == "a"
+        assert refreshed == ["kotak_2026-08", "kotak_2026-09"]
+
+        assign(None, *refs)
+        assert rows["kotak_2026-09"]["t2"]["ownerId"] is None
+        assert db["creditCardEmiOwners"]["kotak"]["12_2026-06"] is None
+    finally:
+        (store.get, store.set_value, store.update, config.data_root,
+         router.dues.refresh_statement) = saved
+
+
 def test_manual_rule_payload():
     card_id, merchant, payload = owner_match.rule_update(
         "kotak", "RZP*SWIGGY 998877 BANGALORE IN", "o1", 1234

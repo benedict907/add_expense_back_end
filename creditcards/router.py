@@ -5,7 +5,7 @@ contains a PDF password, a Gmail token, or attachment bytes.
 """
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import (
     config,
@@ -42,6 +42,22 @@ class OwnerAssignment(BaseModel):
     applyRule: bool = True
     # Scope the learned rule to this card, or to every card.
     ruleScope: str = "card"
+
+
+class TransactionRef(BaseModel):
+    statementId: str
+    transactionId: str
+
+
+class EmiPlanOwnerAssignment(BaseModel):
+    cardId: str
+    tenure: int = Field(ge=1, le=60)
+    # Statement month of the first instalment. With the tenure, this is what
+    # identifies the plan on its card.
+    startMonth: str
+    ownerId: str | None = None
+    # The plan's rows on every statement held. The front end links them.
+    transactions: list[TransactionRef] = Field(min_length=1)
 
 
 class BulkOwnerAssignment(BaseModel):
@@ -365,6 +381,57 @@ def assign_owner_bulk(body: BulkOwnerAssignment, _auth=Depends(require_auth)):
     }
 
 
+@router.patch("/emi-plans/owner")
+def assign_emi_plan_owner(body: EmiPlanOwnerAssignment, _auth=Depends(require_auth)):
+    """Set or clear the person an EMI plan belongs to, for every month.
+
+    Updates the plan's rows on all statements already imported and remembers the
+    plan, so later instalments are assigned as they are synced. No merchant rule
+    is learned: the same shop can have another person's EMI.
+    """
+    data_root = config.data_root()
+    owners = store.load_owners(data_root)
+    if body.ownerId and body.ownerId not in owners:
+        raise HTTPException(status_code=400, detail=f"Unknown owner {body.ownerId!r}")
+    start_month = _month(body.startMonth)
+
+    # Check every row before writing any of them.
+    now = store.now_ms()
+    values = {
+        "ownerId": body.ownerId or None,
+        "ownerName": owners[body.ownerId].get("name", "") if body.ownerId else "",
+        "ownerSource": owner_match.MANUAL if body.ownerId else owner_match.UNKNOWN,
+        "confidence": 1.0 if body.ownerId else 0.0,
+        "updatedAt": now,
+    }
+    per_statement = {}
+    for row in body.transactions:
+        per_statement.setdefault(row.statementId, {})[row.transactionId] = values
+    for statement_id, per_txn in per_statement.items():
+        stored = store.get_transactions(data_root, statement_id)
+        for txn_id in per_txn:
+            if (stored.get(txn_id) or {}).get("cardId") != body.cardId:
+                raise HTTPException(status_code=404, detail="Transaction not found on this card")
+
+    store.save_emi_owner(
+        data_root,
+        body.cardId,
+        owner_match.emi_plan_key(start_month, 1, body.tenure),
+        {"ownerId": body.ownerId, "updatedAt": now} if body.ownerId else None,
+    )
+    for statement_id, per_txn in per_statement.items():
+        store.update_transactions_bulk(data_root, statement_id, per_txn)
+        dues.refresh_statement(data_root, statement_id)
+
+    return {
+        "status": "ok",
+        "ownerId": values["ownerId"],
+        "ownerName": values["ownerName"],
+        "updated": sum(len(per_txn) for per_txn in per_statement.values()),
+        "statements": len(per_statement),
+    }
+
+
 @router.delete("/owners/{owner_id}")
 def delete_owner(owner_id: str, _auth=Depends(require_auth)):
     """Remove a person, but only when nothing points at them.
@@ -390,13 +457,20 @@ def delete_owner(owner_id: str, _auth=Depends(require_auth)):
             if isinstance(rule, dict) and rule.get("ownerId") == owner_id:
                 used_by_rules += 1
 
-    if used_by_txns or used_by_rules:
+    used_by_plans = sum(
+        1
+        for plans in store.load_emi_owners(data_root).values()
+        for plan in (plans or {}).values()
+        if isinstance(plan, dict) and plan.get("ownerId") == owner_id
+    )
+
+    if used_by_txns or used_by_rules or used_by_plans:
         raise HTTPException(
             status_code=409,
             detail=(
                 f"{owners[owner_id].get('name', owner_id)} is still in use: "
-                f"{used_by_txns} transaction(s) and {used_by_rules} merchant "
-                "rule(s). Reassign them first."
+                f"{used_by_txns} transaction(s), {used_by_rules} merchant "
+                f"rule(s) and {used_by_plans} EMI plan(s). Reassign them first."
             ),
         )
 

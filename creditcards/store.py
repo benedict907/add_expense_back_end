@@ -19,6 +19,7 @@ OWNERS = "creditCardOwners"
 STATEMENTS = "creditCardStatements"
 TRANSACTIONS = "creditCardTransactions"
 RULES = "creditCardOwnerRules"
+EMI_OWNERS = "creditCardEmiOwners"
 META = "creditCardMeta"
 
 # Seeded on first run so the dashboard is usable immediately. Editable in the
@@ -101,6 +102,16 @@ def save_rule(data_root: str, card_id: str, merchant: str, payload: dict):
     if not merchant:
         return
     set_value(data_root, payload, RULES, card_id, merchant)
+
+
+def load_emi_owners(data_root: str) -> dict:
+    """{cardId: {"<tenure>_<startMonth>": {ownerId, ...}}} — see emi_plan_key."""
+    return get(data_root, EMI_OWNERS) or {}
+
+
+def save_emi_owner(data_root: str, card_id: str, plan_key: str, payload):
+    """Remember who an EMI plan belongs to. A None payload forgets it."""
+    set_value(data_root, payload, EMI_OWNERS, card_id, plan_key)
 
 
 def load_owner_history(data_root: str, exclude_statement_id: str = None) -> list:
