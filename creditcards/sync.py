@@ -103,7 +103,11 @@ def _build_transactions(statement, card, index, statement_id, existing: dict, no
         )
         by_identity.setdefault(key, prior)
 
-    for txn in statement.transactions:
+    plan_owners = index.emi_plan_owners(
+        card.id, statement.statementMonth, statement.transactions
+    )
+
+    for position, txn in enumerate(statement.transactions):
         txn_id = normalize.transaction_id(
             card.id,
             statement.statementMonth,
@@ -125,7 +129,9 @@ def _build_transactions(statement, card, index, statement_id, existing: dict, no
                 "confidence": 1.0,
             }
         else:
-            owner = index.resolve(card.id, txn.merchant, txn.isEMI)
+            owner = plan_owners.get(position) or index.resolve(
+                card.id, txn.merchant, txn.isEMI
+            )
 
         if owner["ownerId"]:
             detected += 1
@@ -318,6 +324,7 @@ def sync_month(month_key: str, card_ids=None, force: bool = False) -> dict:
         store.load_rules(data_root),
         store.load_owner_history(data_root),
         owners,
+        store.load_emi_owners(data_root),
     )
 
     results = [sync_card(card, month_key, data_root, index, force=force) for card in cards]

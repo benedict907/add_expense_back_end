@@ -195,6 +195,7 @@ GET /credit-cards/preview?cardId=kotak&month=2026-08
 | GET | `/credit-cards/preview` | show/validate a card's Gmail query |
 | GET | `/credit-cards/debug/extract` | parser tuning dump, writes nothing |
 | PATCH | `/credit-cards/transactions/{statementId}/{txnId}/owner` | assign/clear owner, learn the rule |
+| PATCH | `/credit-cards/emi-plans/owner` | assign/clear an EMI plan's owner for every month |
 | GET/POST | `/credit-cards/owners` | list / add a person |
 
 ## Data model
@@ -205,6 +206,7 @@ GET /credit-cards/preview?cardId=kotak&month=2026-08
 <dataRoot>/creditCardStatements/<cardId>_<YYYY-MM> one per card per month
 <dataRoot>/creditCardTransactions/<statementId>/<txnId>
 <dataRoot>/creditCardOwnerRules/<cardId>/<merchant>   "*" cardId = all cards
+<dataRoot>/creditCardEmiOwners/<cardId>/<tenure>_<startMonth>   owner of an EMI plan
 <dataRoot>/creditCardMeta/lastSync
 ```
 
@@ -217,6 +219,7 @@ transaction id is a SHA-1 of card + period + date + amount + normalised merchant
 
 | Confidence | Signal |
 |---|---|
+| 1.00 | the person set on this EMI plan |
 | 1.00 | manual rule, this merchant on this card |
 | 0.85 | manual rule, this merchant on any card |
 | 0.75 | same merchant + same card in an earlier statement |
